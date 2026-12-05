@@ -8,13 +8,13 @@ A Windows app for copying older iPhone photos and videos over USB while leaving 
 
 ## Run on another Windows PC
 
-1. Use a Windows 10 version 2004 or later, or Windows 11 PC with an x64 processor and enough free space. Download the Windows x64 release ZIP from this repository's Releases page, extract it, and run `iPhonePhotoTransfer.exe`. The release is unsigned; Windows may show a security warning. Only run software whose origin you trust.
+1. Use a Windows 10 version 2004 or later, or Windows 11 PC with an x64 processor and enough free space. [Download iPhonePhotoTransfer.exe](https://github.com/DimMiz1/iphone-photo-transfer/releases/download/v0.2.0-preview/iPhonePhotoTransfer.exe) and double-click it. There is no ZIP to extract, installer, or separate .NET download. The release is unsigned; Windows may show a security warning. Only run software whose origin you trust.
 2. Connect the iPhone with a data-capable USB cable. Unlock it, and tap **Trust** or **Allow** if prompted. Keep it unlocked and connected. If Windows cannot see it, follow [Apple's Windows import instructions](https://support.apple.com/120267), including installing Apple Devices if needed. Confirm the iPhone is visible in Windows File Explorer.
 3. Click **Find devices**, select the iPhone, set the date, and choose a destination folder on `D:\` or another drive. The chosen date is exclusive: for example, `1 January 2025` selects dates strictly before that day.
 4. Click **Preview older media**, inspect the list and warnings, then click **Copy and verify** and confirm. The app creates a new, uniquely named transfer folder and does not overwrite existing files.
 5. In that folder, open `manifest.csv` and `scan-warnings.txt`, and open a representative selection of the copied photos and videos. Check failed and skipped items. Keep an additional independent backup.
 
-If there is no release ZIP, build from source as described below. An extracted release is portable; the other PC does not need the .NET SDK.
+The single executable includes the app's .NET runtime and libraries; it extracts native components automatically when needed. Windows or Apple device support may still need separate setup if the PC cannot detect the iPhone. The other PC does not need the .NET SDK.
 
 ## What verification means
 
@@ -49,7 +49,7 @@ dotnet run --project .\tests\TransferTests.csproj -c Release
 To make a portable Windows x64 executable for another PC:
 
 ```powershell
-dotnet publish .\iPhonePhotoTransfer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
+dotnet publish .\iPhonePhotoTransfer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -o .\publish\single
 ```
 
-Copy the contents of `publish` to the other PC. Publishing restores the required .NET runtime packages from NuGet.
+Copy only `publish\single\iPhonePhotoTransfer.exe` to the other PC. Publishing restores the required .NET runtime packages from NuGet.

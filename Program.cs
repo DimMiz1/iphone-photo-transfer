@@ -3,9 +3,24 @@ namespace IPhonePhotoTransfer;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--self-test")
+        {
+            try
+            {
+                _ = typeof(Form).Assembly;
+                _ = PhoneScanner.FindDevicesAsync().GetAwaiter().GetResult();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex);
+                return 1;
+            }
+        }
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
+        return 0;
     }
 }
