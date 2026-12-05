@@ -10,7 +10,7 @@ internal static class Program
             try
             {
                 _ = typeof(Form).Assembly;
-                _ = PhoneScanner.FindDevicesAsync().GetAwaiter().GetResult();
+                foreach (var phone in PhoneSession.FindDevices()) Console.WriteLine(phone.Name);
                 return 0;
             }
             catch (Exception ex)

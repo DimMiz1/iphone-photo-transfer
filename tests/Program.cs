@@ -8,21 +8,20 @@ static void Check(bool condition, string message)
 }
 
 var cutoff = new DateTime(2025, 1, 1);
-Check(TransferEngine.IsOlder(new DateTimeOffset(2024, 12, 30, 12, 0, 0, TimeSpan.Zero), cutoff), "Older date should qualify");
-Check(!TransferEngine.IsOlder(new DateTimeOffset(2025, 1, 2, 12, 0, 0, TimeSpan.Zero), cutoff), "Newer date should not qualify");
-Check(!TransferEngine.IsOlder(DateTimeOffset.MinValue, cutoff), "Missing date should not qualify");
-Check(!TransferEngine.IsOlder(new DateTimeOffset(2025, 1, 1, 12, 0, 0, TimeZoneInfo.Local.GetUtcOffset(cutoff)), cutoff), "Cutoff day is excluded");
+Check(TransferEngine.IsOlder(new DateTime(2024, 12, 31, 23, 59, 0), cutoff), "Older date should qualify");
+Check(!TransferEngine.IsOlder(new DateTime(2025, 1, 1, 0, 0, 1), cutoff), "Cutoff day is excluded");
 Check(TransferEngine.SafeName("CON.jpg") == "_CON.jpg", "Windows reserved names must be safe");
 Check(TransferEngine.Csv("a,b", "quote\"here") == "\"a,b\",\"quote\"\"here\"", "CSV escaping failed");
+Check(TransferEngine.ParseCsv(TransferEngine.Csv("a,b", "quote\"here", "")).SequenceEqual(new[] { "a,b", "quote\"here", "" }),
+    "CSV parsing must reverse CSV writing");
 
 string root = Path.Combine(Path.GetTempPath(), "iphone-transfer-test-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 try
 {
     byte[] data = Encoding.UTF8.GetBytes("media content");
-    string session = TransferEngine.CreateSessionDirectory(root);
-    string media = Path.Combine(session, "media");
-    var result = await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "image.jpg", (ulong)data.Length, CancellationToken.None);
+    string media = Path.Combine(root, "media");
+    var result = await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "image.jpg", data.Length, CancellationToken.None);
     Check(File.ReadAllBytes(result.Path).SequenceEqual(data), "Copy contents differ");
     Check(result.Hash == Convert.ToHexString(SHA256.HashData(data)), "Hash differs");
     var second = await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "image.jpg", null, CancellationToken.None);
@@ -39,187 +38,190 @@ try
         throw new Exception("Empty source must fail");
     }
     catch (IOException) { }
-    using var cancellation = new CancellationTokenSource();
-    cancellation.Cancel();
-    try
+    using (var cancelled = new CancellationTokenSource())
     {
-        await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "cancel.jpg", null, cancellation.Token);
-        throw new Exception("Cancelled copy must fail");
+        cancelled.Cancel();
+        try
+        {
+            await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "cancel.jpg", null, cancelled.Token);
+            throw new Exception("Cancelled copy must fail");
+        }
+        catch (OperationCanceledException) { }
     }
-    catch (OperationCanceledException) { }
     Check(!Directory.EnumerateFiles(media, "*.partial").Any(), "Partial files must be cleaned up");
     Check(!File.Exists(Path.Combine(media, "bad.jpg")), "Failed copy must not appear complete");
 
-    var progress = new CapturedProgress();
-    await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "progress.jpg", (ulong)data.Length,
-        CancellationToken.None, progress);
-    Check(progress.Updates.Any(p => p.Phase == "Copying"), "Copy must report that it is running");
-    Check(progress.Updates.Any(p => p.Phase == "Verifying saved copy"), "Verification must be visible");
-    Check(progress.Updates.Last() == new CopyProgress("Verified", data.Length, data.Length), "Final byte progress must be complete");
-
-    try
-    {
-        await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "too-large.jpg", null,
-            CancellationToken.None, maximumBytes: data.Length - 1);
-        throw new Exception("Unknown-size files above the cap must fail");
-    }
-    catch (IOException) { }
-    Check(!File.Exists(Path.Combine(media, "too-large.jpg")), "Oversized file must not be finalized");
-    Check(!Directory.EnumerateFiles(media, "*.partial").Any(), "Oversized partial must be cleaned up");
+    var progress = new Collect<CopyProgress>();
+    await TransferEngine.CopyVerifiedAsync(new MemoryStream(data), media, "progress.jpg", data.Length, CancellationToken.None, progress);
+    Check(progress.Items.Any(p => p.Phase == "Copying") && progress.Items.Any(p => p.Phase == "Verifying"), "Copy and verification must be visible");
+    Check(progress.Items.Last() == new CopyProgress("Verified", data.Length, data.Length), "Final byte progress must be complete");
 
     var boundaries = new BatchLayout();
-    Check(boundaries.Add(10_000_000_000) == 1, "First file should be in batch 1");
-    Check(boundaries.Add(5_000_000_000) == 1, "Exact capacity should fit");
-    Check(boundaries.Bytes == BatchLayout.UsbBatchLimit, "Batch cap must be measured in decimal bytes");
-    Check(boundaries.Add(1) == 2, "One byte over capacity must start a new batch");
-    Check(boundaries.Bytes == 1, "New batch should reset used bytes");
+    Check(boundaries.Add(10_000_000_000) == 1 && boundaries.Add(5_000_000_000) == 1, "Exact capacity should fit in batch 1");
+    Check(boundaries.Add(1) == 2 && boundaries.Bytes == 1, "One byte over capacity must start a new batch");
     try { boundaries.Add(BatchLayout.UsbBatchLimit + 1); throw new Exception("Oversized files must not be assigned"); }
     catch (IOException) { }
-    Check(boundaries.Number == 2 && boundaries.Bytes == 1, "Rejected file must not change the batch state");
 
-    var smallBatches = new BatchLayout(data.Length * 2);
-    string batchSession = TransferEngine.CreateSessionDirectory(root);
-    var firstBatchCopy = await TransferEngine.CopyToBatchAsync(new MemoryStream(data), batchSession,
-        "same.jpg", null, smallBatches, CancellationToken.None);
-    var secondBatchCopy = await TransferEngine.CopyToBatchAsync(new MemoryStream(data), batchSession,
-        "same.jpg", null, smallBatches, CancellationToken.None);
-    var thirdBatchCopy = await TransferEngine.CopyToBatchAsync(new MemoryStream(data), batchSession,
-        "same.jpg", null, smallBatches, CancellationToken.None);
-    Check(firstBatchCopy.Path.Contains("Batch-001") && secondBatchCopy.Path.Contains("Batch-001") &&
-        thirdBatchCopy.Path.Contains("Batch-002"), "Verified files must be placed into numbered batches");
-    Check(firstBatchCopy.Path != secondBatchCopy.Path, "Same-name media must stay distinct");
-    Check(File.ReadAllBytes(thirdBatchCopy.Path).SequenceEqual(data), "Batch placement must preserve the verified bytes");
-    Check(!Directory.EnumerateFiles(Path.Combine(batchSession, ".incoming")).Any(), "Staging must not retain media after placement");
+    var placed = await TransferEngine.CopyToBatchAsync(new MemoryStream(data), Path.Combine(root, "placed"), "IMG_1.HEIC",
+        new DateTime(2023, 4, 5, 6, 7, 8), data.Length, new BatchLayout(), CancellationToken.None);
+    Check(placed.Path.EndsWith(@"Batch-001\2023-04\IMG_1.HEIC"), "Files must be placed in Batch-NNN\\yyyy-MM: " + placed.Path);
+    Check(File.GetLastWriteTime(placed.Path) == new DateTime(2023, 4, 5, 6, 7, 8), "Saved file must carry the date taken");
 
-    using var verifyCancellation = new CancellationTokenSource();
-    try
+    using (var verifyCancellation = new CancellationTokenSource())
     {
-        await TransferEngine.CopyToBatchAsync(new MemoryStream(data), batchSession, "stop-during-verify.jpg", null,
-            smallBatches, verifyCancellation.Token, new CallbackProgress(update =>
-            {
-                if (update.Phase == "Verifying saved copy") verifyCancellation.Cancel();
-            }));
-        throw new Exception("Stopping during verification must not finalize a file");
+        try
+        {
+            await TransferEngine.CopyToBatchAsync(new MemoryStream(data), Path.Combine(root, "placed"), "stop.jpg", DateTime.Today,
+                null, new BatchLayout(), verifyCancellation.Token,
+                new Callback<CopyProgress>(p => { if (p.Phase == "Verifying") verifyCancellation.Cancel(); }));
+            throw new Exception("Stopping during verification must not finalize a file");
+        }
+        catch (OperationCanceledException) { }
+        Check(!Directory.EnumerateFiles(Path.Combine(root, "placed"), "*stop*", SearchOption.AllDirectories).Any(), "Cancelled copy must not be published");
     }
-    catch (OperationCanceledException) { }
-    Check(!Directory.EnumerateFiles(batchSession, "*stop-during-verify*", SearchOption.AllDirectories).Any(),
-        "Cancelled verification must not publish media");
-    Check(!Directory.EnumerateFiles(Path.Combine(batchSession, ".incoming")).Any(),
-        "Cancelled verification must clean up staging");
-    Console.WriteLine("Transfer safety checks passed.");
+
+    // Full pipeline with a fake iPhone: copy, resume without duplicates, continue the last batch, and handle failures.
+    string destination = Path.Combine(root, "job");
+    Directory.CreateDirectory(destination);
+    PhoneItem Item(string name, DateTime date, int size, Func<Stream>? open = null)
+    {
+        byte[] bytes = Enumerable.Range(0, size).Select(i => (byte)(name.Length + i)).ToArray();
+        return new PhoneItem(@"\Internal Storage\" + date.ToString("yyyyMM") + @"_a\" + name, name, date, size,
+            open ?? (() => new MemoryStream(bytes)));
+    }
+    var items = new List<PhoneItem>
+    {
+        Item("NEW.JPG", new DateTime(2024, 3, 1), 10),
+        Item("OLD.HEIC", new DateTime(2022, 1, 2), 10),
+        Item("MID.MOV", new DateTime(2023, 6, 1), 10),
+    };
+    TransferJob.Scanner Fake(IEnumerable<PhoneItem> eligible, bool incomplete = false) => (p, t) =>
+    {
+        var scan = new ScanResult { Files = 5, Newer = 2, Incomplete = incomplete };
+        scan.Eligible.AddRange(eligible);
+        p.Report(new ScanProgress("Checking fake", 0, 1, 0, 0));
+        return scan;
+    };
+    var statuses = new Collect<JobStatus>();
+    var logs = new Collect<string>();
+    var first = await TransferJob.RunAsync(Fake(items), cutoff, destination, statuses, logs, CancellationToken.None, batchLimit: 25);
+    string transferRoot = Path.Combine(destination, TransferJob.FolderName);
+    Check(first.Complete && first.Copied == 3 && first.Failed == 0, "Fake job must copy everything");
+    Check(File.Exists(Path.Combine(transferRoot, @"Batch-001\2022-01\OLD.HEIC")) && File.Exists(Path.Combine(transferRoot, @"Batch-001\2023-06\MID.MOV")) &&
+        File.Exists(Path.Combine(transferRoot, @"Batch-002\2024-03\NEW.JPG")), "Oldest files must fill Batch-001 first");
+    Check(statuses.Items.Any(s => s.Overall.StartsWith("Copying file 3 of 3")) && statuses.Items.Any(s => s.Overall.StartsWith("Checking iPhone folder")),
+        "Scan and copy progress must be reported");
+    Check(File.Exists(Path.Combine(transferRoot, "manifest.csv")) && File.Exists(Path.Combine(transferRoot, @"Batch-002\manifest.csv")) &&
+        File.Exists(Path.Combine(transferRoot, "USB-STICK-INSTRUCTIONS.txt")), "Manifests and instructions must be written");
+    Check(File.ReadAllText(Path.Combine(transferRoot, "HOW-TO-FREE-IPHONE-SPACE.txt")).Contains("Copy finished"), "Guide must say the copy finished");
+
+    File.WriteAllText(Path.Combine(transferRoot, @".incoming\leftover.partial"), "x");
+    items.Add(Item("LATER.PNG", new DateTime(2024, 6, 1), 10));
+    var resumed = await TransferJob.RunAsync(Fake(items), cutoff, destination, statuses, logs, CancellationToken.None, batchLimit: 25);
+    Check(resumed.Complete && resumed.AlreadyCopied == 3 && resumed.Copied == 1, "Resume must skip verified files");
+    Check(File.Exists(Path.Combine(transferRoot, @"Batch-002\2024-06\LATER.PNG")), "Resume must continue filling the last batch");
+    Check(Directory.EnumerateFiles(transferRoot, "*", SearchOption.AllDirectories).Count(f => Path.GetExtension(f) is ".HEIC" or ".MOV" or ".JPG" or ".PNG") == 4,
+        "Resume must not duplicate files");
+    Check(!Directory.EnumerateFiles(Path.Combine(transferRoot, ".incoming")).Any(), "Leftover staging files must be removed");
+
+    var broken = new List<PhoneItem>(items) { Item("BROKEN.JPG", new DateTime(2024, 7, 1), 10, () => throw new IOException("device gone")) };
+    var failed = await TransferJob.RunAsync(Fake(broken), cutoff, destination, statuses, logs, CancellationToken.None, batchLimit: 25);
+    Check(!failed.Complete && failed.Failed == 1 && failed.AlreadyCopied == 4, "A failed file must be reported and block 'complete'");
+    Check(File.ReadAllText(Path.Combine(transferRoot, "HOW-TO-FREE-IPHONE-SPACE.txt")).Contains("NOT READY"), "Guide must warn when not finished");
+    Check(File.ReadAllText(Path.Combine(transferRoot, "manifest.csv")).Contains("\"FAILED\""), "Failures must be in the manifest");
+
+    var dead = Enumerable.Range(1, 5).Select(i => Item($"DEAD{i}.JPG", new DateTime(2024, 8, i), 10, () => throw new IOException("no reply"))).ToList();
+    var stoppedEarly = await TransferJob.RunAsync(Fake(dead), cutoff, destination, statuses, logs, CancellationToken.None, batchLimit: 25);
+    Check(stoppedEarly.Failed == 3 && stoppedEarly.Problem != null, "Three failures in a row must stop the run");
+
+    var partial = await TransferJob.RunAsync(Fake(items, incomplete: true), cutoff, destination, statuses, logs, CancellationToken.None, batchLimit: 25);
+    Check(!partial.Complete, "An incomplete iPhone scan must never be reported as complete");
+
+    using (var stop = new CancellationTokenSource())
+    {
+        var slow = new List<PhoneItem> { Item("STOP.JPG", new DateTime(2021, 1, 1), 10, () => { stop.Cancel(); return new MemoryStream(new byte[10]); }) };
+        var stopped = await TransferJob.RunAsync(Fake(slow), cutoff, destination, statuses, logs, stop.Token, batchLimit: 25);
+        Check(stopped.Stopped && !stopped.Complete, "Stop must be reported");
+    }
+
+    string tight = Path.Combine(root, "space");
+    Directory.CreateDirectory(tight);
+    var huge = new List<PhoneItem> { new(@"\x\HUGE.MOV", "HUGE.MOV", new DateTime(2020, 1, 1), long.MaxValue / 4, () => new MemoryStream()) };
+    var noSpace = await TransferJob.RunAsync(Fake(huge), cutoff, tight, statuses, logs, CancellationToken.None);
+    Check(noSpace.Problem?.Contains("Not enough free space") == true && noSpace.Copied == 0, "Missing disk space must stop before copying");
+    Console.WriteLine("Transfer safety and resume checks passed.");
 }
 finally { Directory.Delete(root, true); }
 
-using (var blockedCancellation = new CancellationTokenSource())
-{
-    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var pending = PhoneScanner.DeviceOperationAsync<int>(() =>
-    {
-        started.SetResult();
-        release.Task.GetAwaiter().GetResult();
-        throw new OperationCanceledException();
-    }, blockedCancellation.Token);
-    try
-    {
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        blockedCancellation.Cancel();
-        try
-        {
-            await pending.WaitAsync(TimeSpan.FromSeconds(5));
-            throw new Exception("Blocked device calls must respect Stop");
-        }
-        catch (OperationCanceledException) { }
-        Console.WriteLine("Blocked-driver cancellation check passed.");
-    }
-    finally { release.TrySetResult(); }
-}
-
-var timedOutScan = new ScanResult { MediaCount = 12, LastActivity = "Listing files in Internal Storage\\202603_a" };
-await PhoneScanner.PreservePartialScanAsync(timedOutScan,
-    () => Task.FromException(new TimeoutException("Device did not respond.")), CancellationToken.None);
-Check(timedOutScan.Incomplete && timedOutScan.MediaCount == 12, "Timeout must retain scanned results and mark them incomplete");
-Check(timedOutScan.Warnings.Single().Contains("202603_a") && timedOutScan.Warnings.Single().Contains("not checked"),
-    "Timeout warning must identify the interrupted folder and incomplete scan");
-
-using (var stoppedScanCancellation = new CancellationTokenSource())
-{
-    stoppedScanCancellation.Cancel();
-    var stoppedScan = new ScanResult { MediaCount = 5, LastActivity = "Reading dates" };
-    await PhoneScanner.PreservePartialScanAsync(stoppedScan,
-        () => Task.FromCanceled(stoppedScanCancellation.Token), stoppedScanCancellation.Token);
-    Check(stoppedScan.Incomplete && stoppedScan.MediaCount == 5 && stoppedScan.Warnings.Single().Contains("stopped by user"),
-        "Stop must retain scanned results and clearly mark them incomplete");
-}
-
 try
 {
-    var devices = await PhoneScanner.FindDevicesAsync();
-    Console.WriteLine($"Portable-device discovery succeeded; {devices.Count} device(s) found.");
-    if (args.Contains("--scan-iphone"))
+    var devices = PhoneSession.FindDevices();
+    Console.WriteLine($"Portable-device discovery succeeded; {devices.Count} device(s) found: {string.Join(", ", devices)}");
+    if (args.Contains("--iphone"))
     {
-        var iphone = devices.FirstOrDefault(d => d.Name.Contains("iPhone", StringComparison.OrdinalIgnoreCase));
-        if (iphone == null)
-            Console.WriteLine("No connected iPhone detected; physical scan remains untested.");
-        else
+        // Real iPhone: copy only the oldest month into a temporary folder, run twice to prove resume, then delete the copies.
+        var phone = devices.FirstOrDefault(d => d.Name.Contains("iPhone", StringComparison.OrdinalIgnoreCase)) ??
+            throw new Exception("No iPhone connected");
+        var phoneCutoff = new DateTime(2022, 2, 1);
+        string folder = Path.Combine(Path.GetTempPath(), "iphone-real-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
         {
-            int scanSeconds = args.Contains("--full-scan") ? 600 : 90;
-            using var scanCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(scanSeconds));
-            int updates = 0;
+            for (int run = 1; run <= 2; run++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                using var session = PhoneSession.Open(phone);
+                int updates = 0;
+                var job = await TransferJob.RunAsync((p, t) => session.Scan(phoneCutoff, p, t), phoneCutoff, folder,
+                    new Callback<JobStatus>(_ => Interlocked.Increment(ref updates)), new Callback<string>(l => Console.WriteLine("  log: " + l)),
+                    CancellationToken.None);
+                Console.WriteLine($"Run {run}: {clock.Elapsed.TotalSeconds:F0}s, files on iPhone={job.Scan?.Files}, folders={job.Scan?.Folders}, " +
+                    $"eligible={job.Scan?.Eligible.Count}, copied={job.Copied}, already={job.AlreadyCopied}, failed={job.Failed}, " +
+                    $"deletable={job.Scan?.Deletable}, complete={job.Complete}, status updates={updates}");
+                int eligible = job.Scan?.Eligible.Count ?? 0;
+                Check(job.Complete && eligible > 0, "Real iPhone run must complete");
+                Check(run == 1 ? job.Copied == eligible : job.Copied == 0 && job.AlreadyCopied == eligible, "Second run must skip everything");
+            }
+            foreach (var file in Directory.EnumerateFiles(Path.Combine(folder, TransferJob.FolderName, "Batch-001"), "*", SearchOption.AllDirectories))
+                Console.WriteLine($"  saved {Path.GetRelativePath(folder, file)} {new FileInfo(file).Length:N0} bytes, date {File.GetLastWriteTime(file):yyyy-MM-dd HH:mm}");
+        }
+        finally { Directory.Delete(folder, true); }
+        Console.WriteLine("Real iPhone copy and resume check passed.");
+
+        // Copy a median-size file of each type to prove the reported sizes match the data for every format.
+        using (var session = PhoneSession.Open(phone))
+        {
+            var all = session.Scan(DateTime.Today.AddDays(1), null, CancellationToken.None);
+            string samples = Path.Combine(Path.GetTempPath(), "iphone-type-test-" + Guid.NewGuid().ToString("N"));
             try
             {
-                var scanResult = await Task.Run(() => PhoneScanner.ScanAsync(iphone, DateTime.Today.AddYears(-1),
-                    new CountedScanProgress(text =>
-                    {
-                        if (Interlocked.Increment(ref updates) <= 12) Console.WriteLine("Scan activity: " + text);
-                    }), scanCancellation.Token));
-                Console.WriteLine($"iPhone scan: media root found={scanResult.FoundMediaRoot}; media={scanResult.MediaCount}; eligible={scanResult.Eligible.Count}; missing dates={scanResult.UnknownDates}; warnings={scanResult.Warnings.Count}; activity updates={updates}.");
-                if (args.Contains("--sample-copy"))
+                foreach (var group in all.Eligible.GroupBy(i => Path.GetExtension(i.Name).ToUpperInvariant()).OrderBy(g => g.Key))
                 {
-                    var sample = scanResult.Eligible.FirstOrDefault(item => item.Size is > 0 and < 10_000_000) ??
-                        throw new InvalidOperationException("No small eligible iPhone file available for sample copy");
-                    string sampleFolder = Path.Combine(Path.GetTempPath(), "iphone-sample-test-" + Guid.NewGuid().ToString("N"));
-                    Directory.CreateDirectory(sampleFolder);
-                    try
-                    {
-                        var result = await Task.Run(async () =>
-                        {
-                            using var deviceStream = await PhoneScanner.DeviceOperationAsync(() => sample.File.OpenReadAsync(), scanCancellation.Token);
-                            await using var stream = deviceStream.AsStreamForRead();
-                            return await TransferEngine.CopyToBatchAsync(stream, sampleFolder, sample.File.Name,
-                                sample.Size, new BatchLayout(), scanCancellation.Token);
-                        });
-                        Check(result.Bytes > 0 && File.Exists(result.Path), "Physical sample copy failed");
-                        Console.WriteLine($"Physical iPhone sample copied and hash-verified: {result.Bytes} bytes.");
-                    }
-                    finally { Directory.Delete(sampleFolder, true); }
+                    var item = group.OrderBy(i => i.Size).ElementAt(group.Count() / 2);
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    await using var stream = item.OpenRead();
+                    var copy = await TransferEngine.CopyToBatchAsync(stream, samples, item.Name, item.Captured, item.Size, new BatchLayout(), CancellationToken.None);
+                    Console.WriteLine($"  {group.Key}: {group.Count()} files, sample {item.Name} {copy.Bytes:N0} bytes verified in {clock.ElapsedMilliseconds} ms");
                 }
             }
-            catch (OperationCanceledException) when (scanCancellation.IsCancellationRequested)
-            {
-                Console.WriteLine($"Bounded physical scan stopped at {scanSeconds} seconds after {updates} activity updates; full library scan remains unverified.");
-            }
+            finally { if (Directory.Exists(samples)) Directory.Delete(samples, true); }
         }
+        Console.WriteLine("Every file type copied with matching size and SHA-256.");
     }
 }
 catch (Exception ex)
 {
-    Console.WriteLine("Portable-device integration check failed: " + ex);
+    Console.WriteLine("Portable-device check failed: " + ex);
     Environment.ExitCode = 1;
 }
 
-internal sealed class CapturedProgress : IProgress<CopyProgress>
+internal sealed class Collect<T> : IProgress<T>
 {
-    internal List<CopyProgress> Updates { get; } = new();
-    public void Report(CopyProgress value) => Updates.Add(value);
+    internal List<T> Items { get; } = new();
+    public void Report(T value) { lock (Items) Items.Add(value); }
 }
 
-internal sealed class CountedScanProgress(Action<string> update) : IProgress<string>
+internal sealed class Callback<T>(Action<T> update) : IProgress<T>
 {
-    public void Report(string value) => update(value);
-}
-
-internal sealed class CallbackProgress(Action<CopyProgress> update) : IProgress<CopyProgress>
-{
-    public void Report(CopyProgress value) => update(value);
+    public void Report(T value) => update(value);
 }

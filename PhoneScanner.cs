@@ -1,7 +1,4 @@
-using Windows.Devices.Enumeration;
-using Windows.Devices.Portable;
-using Windows.Storage;
-using Windows.Foundation;
+using MediaDevices;
 
 namespace IPhonePhotoTransfer;
 
@@ -10,214 +7,134 @@ internal record PhoneDevice(string Id, string Name)
     public override string ToString() => Name;
 }
 
-internal record PhoneItem(StorageFile File, string RelativePath, DateTimeOffset Captured, string DateProperty, ulong? Size);
+// Captured is the date the iPhone reports for the item; Photos uses the same date to order its library.
+internal record PhoneItem(string DevicePath, string Name, DateTime Captured, long Size, Func<Stream> OpenRead)
+{
+    internal string Key => TransferRecord.Key(Captured, Size, Name);
+}
+
+internal record ScanProgress(string Activity, int FoldersDone, int FolderTotal, int Eligible, long EligibleBytes);
 
 internal sealed class ScanResult
 {
     internal List<PhoneItem> Eligible { get; } = new();
     internal List<string> Warnings { get; } = new();
-    internal int UnknownDates { get; set; }
+    internal int Files { get; set; }
     internal int Newer { get; set; }
-    internal int MediaCount { get; set; }
-    internal bool FoundMediaRoot { get; set; }
+    internal int MissingDate { get; set; }
+    internal int Folders { get; set; }
+    internal int Deletable { get; set; }
     internal bool Incomplete { get; set; }
-    internal string LastActivity { get; set; } = "Opening the iPhone";
+    internal long EligibleBytes => Eligible.Sum(i => i.Size);
 }
 
-internal static class PhoneScanner
+/// <summary>Reads the iPhone through Windows Portable Devices (the layer File Explorer uses).</summary>
+internal sealed class PhoneSession : IDisposable
 {
-    private static readonly HashSet<string> MediaExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".jpg", ".jpeg", ".heic", ".heif", ".png", ".gif", ".tif", ".tiff", ".dng",
-        ".mov", ".mp4", ".m4v", ".avi", ".3gp"
-    };
+    private readonly MediaDevice device;
 
-    internal static async Task<T> DeviceOperationAsync<T>(Func<IAsyncOperation<T>> startOperation, CancellationToken cancellationToken)
+    private PhoneSession(MediaDevice device) => this.device = device;
+
+    internal static List<PhoneDevice> FindDevices() =>
+        (MediaDeviceManager.Instance.GetDevices() ?? Enumerable.Empty<MediaDevice>())
+            .Select(d => new PhoneDevice(d.DeviceId, Describe(d)))
+            .ToList();
+
+    private static string Describe(MediaDevice d)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var deviceToken = timeout.Token;
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-        try
-        {
-            // A driver can block even while creating its WinRT async operation.
-            var pending = Task.Run(async () =>
-            {
-                deviceToken.ThrowIfCancellationRequested();
-                var result = await startOperation().AsTask(deviceToken);
-                if (deviceToken.IsCancellationRequested)
-                {
-                    if (result is IDisposable disposable) disposable.Dispose();
-                    deviceToken.ThrowIfCancellationRequested();
-                }
-                return result;
-            }, deviceToken);
-            return await pending.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException("The iPhone did not respond within 60 seconds. Keep it unlocked; reconnect it and retry.");
-        }
-        catch (TimeoutException)
-        {
-            timeout.Cancel();
-            throw new TimeoutException("The iPhone did not respond within 60 seconds. Keep it unlocked; reconnect it and retry.");
-        }
+        foreach (string? name in new[] { d.FriendlyName, d.Description, d.Model })
+            if (!string.IsNullOrWhiteSpace(name)) return name;
+        return "Portable device";
     }
 
-    internal static async Task<List<PhoneDevice>> FindDevicesAsync(CancellationToken cancellationToken = default)
+    internal static PhoneSession Open(PhoneDevice phone)
     {
-        var devices = await DeviceOperationAsync(() => DeviceInformation.FindAllAsync(StorageDevice.GetDeviceSelector()), cancellationToken);
-        return devices.Select(d => new PhoneDevice(d.Id, d.Name)).ToList();
+        var device = (MediaDeviceManager.Instance.GetDevices() ?? Enumerable.Empty<MediaDevice>()).FirstOrDefault(d => d.DeviceId == phone.Id) ??
+            throw new IOException("The iPhone is no longer connected. Reconnect it, unlock it, tap Trust, then click Refresh.");
+        device.Connect(MediaDeviceAccess.GenericRead, MediaDeviceShare.Read);
+        return new PhoneSession(device);
     }
 
-    internal static async Task<ScanResult> ScanAsync(PhoneDevice device, DateTime cutoff, IProgress<string> progress, CancellationToken cancellationToken)
+    internal ScanResult Scan(DateTime cutoff, IProgress<ScanProgress>? progress, CancellationToken token)
     {
         var result = new ScanResult();
-        var trackedProgress = new ScanProgress(result, progress);
-        await PreservePartialScanAsync(result, async () =>
+        var folders = new List<string>();
+        var pending = new Queue<(string Path, int Depth)>();
+        progress?.Report(new ScanProgress("Opening iPhone storage", 0, 0, 0, 0));
+        foreach (string root in device.GetDirectories(@"\")) pending.Enqueue((root, 0));
+        while (pending.Count > 0)
         {
-            trackedProgress.Report("Opening the iPhone. Waiting for Windows USB access...");
-            cancellationToken.ThrowIfCancellationRequested();
-            var root = await Task.Run(() => StorageDevice.FromId(device.Id), cancellationToken)
-                .WaitAsync(TimeSpan.FromSeconds(60), cancellationToken) ??
-                throw new IOException("Windows could not open this device. Unlock and trust the iPhone, then try again.");
-            await FindMediaRootAsync(root, "", cutoff, result, trackedProgress, 0, cancellationToken);
-            if (!result.FoundMediaRoot)
+            token.ThrowIfCancellationRequested();
+            var (path, depth) = pending.Dequeue();
+            folders.Add(path);
+            progress?.Report(new ScanProgress("Finding folders: " + path, 0, 0, 0, 0));
+            if (depth >= 10)
             {
                 result.Incomplete = true;
-                result.Warnings.Add("No DCIM or Internal Storage folder was found. Unlock the iPhone, trust this PC, and check that photos are available locally.");
+                result.Warnings.Add("Folder nesting limit reached at " + path);
+                continue;
             }
-        }, cancellationToken);
+            try
+            {
+                foreach (string child in device.GetDirectories(path)) pending.Enqueue((child, depth + 1));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                result.Incomplete = true;
+                result.Warnings.Add($"Cannot list folders in {path}: {ex.Message}");
+            }
+        }
+        if (folders.Count == 0)
+        {
+            result.Incomplete = true;
+            result.Warnings.Add("The iPhone shows no storage. Unlock it, tap Trust on the iPhone, then click Refresh and Start again.");
+            return result;
+        }
+
+        // iPhone camera folders are named by month (for example 202203_a), so this processes the oldest first.
+        folders.Sort(StringComparer.OrdinalIgnoreCase);
+        result.Folders = folders.Count;
+        long eligibleBytes = 0;
+        for (int i = 0; i < folders.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            string folder = folders[i];
+            progress?.Report(new ScanProgress("Checking " + folder, i, folders.Count, result.Eligible.Count, eligibleBytes));
+            try
+            {
+                foreach (var entry in device.GetDirectoryInfo(folder).EnumerateFiles())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (entry is not MediaFileInfo file) continue;
+                    result.Files++;
+                    if ((file.Attributes & MediaFileAttributes.CanDelete) != 0) result.Deletable++;
+                    // Missing dates are skipped rather than guessed.
+                    if (file.CreationTime is not DateTime captured || captured.Year < 1990)
+                    {
+                        result.MissingDate++;
+                        continue;
+                    }
+                    if (!TransferEngine.IsOlder(captured, cutoff)) { result.Newer++; continue; }
+                    long size = (long)Math.Min(file.Length, long.MaxValue);
+                    result.Eligible.Add(new PhoneItem(file.FullName, file.Name, captured, size, file.OpenRead));
+                    eligibleBytes += size;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                result.Incomplete = true;
+                result.Warnings.Add($"Cannot read folder {folder}: {ex.Message}");
+            }
+        }
+        progress?.Report(new ScanProgress("Finished checking the iPhone", folders.Count, folders.Count, result.Eligible.Count, eligibleBytes));
+        if (result.MissingDate > 0)
+            result.Warnings.Add($"{result.MissingDate} file(s) have no date on the iPhone and were not copied.");
         return result;
     }
 
-    internal static async Task PreservePartialScanAsync(ScanResult result, Func<Task> scan, CancellationToken cancellationToken)
+    public void Dispose()
     {
-        try { await scan(); }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            result.Incomplete = true;
-            result.Warnings.Add($"Scan stopped by user during: {result.LastActivity}. Some files and folders were not checked.");
-        }
-        catch (TimeoutException ex)
-        {
-            result.Incomplete = true;
-            result.Warnings.Add($"Scan timed out during: {result.LastActivity}. {ex.Message} Some files and folders were not checked.");
-        }
-    }
-
-    private sealed class ScanProgress(ScanResult result, IProgress<string> target) : IProgress<string>
-    {
-        public void Report(string value)
-        {
-            result.LastActivity = value;
-            target.Report(value);
-        }
-    }
-
-    private static async Task FindMediaRootAsync(StorageFolder folder, string path, DateTime cutoff, ScanResult result, IProgress<string> progress, int depth, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        progress.Report("Looking for camera storage: " + (string.IsNullOrEmpty(path) ? "device root" : path));
-        if (depth > 8)
-        {
-            result.Incomplete = true;
-            result.Warnings.Add($"Folder nesting limit reached at {path}.");
-            return;
-        }
-        IReadOnlyList<StorageFolder> children;
-        try { children = await DeviceOperationAsync(() => folder.GetFoldersAsync(), cancellationToken); }
-        catch (OperationCanceledException) { throw; }
-        catch (TimeoutException) { throw; }
-        catch (Exception ex)
-        {
-            result.Incomplete = true;
-            result.Warnings.Add($"Cannot list {path}: {ex.Message}");
-            return;
-        }
-        foreach (var child in children)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            string childPath = string.IsNullOrEmpty(path) ? child.Name : path + "\\" + child.Name;
-            // Some iPhones expose dated camera folders directly under Internal Storage, without DCIM.
-            if (child.Name.Equals("DCIM", StringComparison.OrdinalIgnoreCase) ||
-                child.Name.Equals("Internal Storage", StringComparison.OrdinalIgnoreCase))
-            {
-                result.FoundMediaRoot = true;
-                await ScanFolderAsync(child, childPath, cutoff, result, progress, 0, cancellationToken);
-            }
-            else
-                await FindMediaRootAsync(child, childPath, cutoff, result, progress, depth + 1, cancellationToken);
-        }
-    }
-
-    private static async Task ScanFolderAsync(StorageFolder folder, string path, DateTime cutoff, ScanResult result, IProgress<string> progress, int depth, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (depth > 20)
-        {
-            result.Incomplete = true;
-            result.Warnings.Add($"Folder nesting limit reached at {path}.");
-            return;
-        }
-        progress.Report("Listing files in " + path);
-        var updates = System.Diagnostics.Stopwatch.StartNew();
-        try
-        {
-            foreach (var file in await DeviceOperationAsync(() => folder.GetFilesAsync(), cancellationToken))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!MediaExtensions.Contains(Path.GetExtension(file.Name))) continue;
-                result.MediaCount++;
-                if (result.MediaCount == 1 || updates.ElapsedMilliseconds >= 150)
-                {
-                    progress.Report($"Reading dates: {result.MediaCount:N0} media checked, {result.Eligible.Count:N0} older, {result.UnknownDates:N0} dates missing. {file.Name}");
-                    updates.Restart();
-                }
-                try
-                {
-                    // Do not substitute created/modified dates for missing capture metadata.
-                    var props = await DeviceOperationAsync(() => file.Properties.RetrievePropertiesAsync(new[] { "System.Photo.DateTaken" }), cancellationToken);
-                    DateTimeOffset captured = DateTimeOffset.MinValue;
-                    string property = "";
-                    foreach (string key in new[] { "System.Photo.DateTaken" })
-                    {
-                        if (props.TryGetValue(key, out var value) && value is DateTimeOffset date && date.Year > 1601)
-                        {
-                            captured = date;
-                            property = key;
-                            break;
-                        }
-                    }
-                    if (captured == DateTimeOffset.MinValue) { result.UnknownDates++; continue; }
-                    if (!TransferEngine.IsOlder(captured, cutoff)) { result.Newer++; continue; }
-                    ulong? size = null;
-                    try { size = (await DeviceOperationAsync(() => file.GetBasicPropertiesAsync(), cancellationToken)).Size; }
-                    catch (OperationCanceledException) { throw; }
-                    catch (TimeoutException) { throw; }
-                    catch (Exception ex) { result.Warnings.Add($"Size unavailable for {path}\\{file.Name}: {ex.Message}"); }
-                    result.Eligible.Add(new PhoneItem(file, path + "\\" + file.Name, captured, property, size));
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (TimeoutException) { throw; }
-                catch (Exception ex)
-                {
-                    result.UnknownDates++;
-                    result.Warnings.Add($"Cannot read capture date for {path}\\{file.Name}: {ex.Message}");
-                }
-            }
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (TimeoutException) { throw; }
-        catch (Exception ex) { result.Incomplete = true; result.Warnings.Add($"Cannot list files in {path}: {ex.Message}"); }
-
-        try
-        {
-            foreach (var child in await DeviceOperationAsync(() => folder.GetFoldersAsync(), cancellationToken))
-                await ScanFolderAsync(child, path + "\\" + child.Name, cutoff, result, progress, depth + 1, cancellationToken);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (TimeoutException) { throw; }
-        catch (Exception ex) { result.Incomplete = true; result.Warnings.Add($"Cannot list subfolders in {path}: {ex.Message}"); }
+        try { if (device.IsConnected) device.Disconnect(); } catch { }
+        try { device.Dispose(); } catch { }
     }
 }
