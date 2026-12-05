@@ -20,6 +20,8 @@ internal sealed class ScanResult
     internal int Newer { get; set; }
     internal int MediaCount { get; set; }
     internal bool FoundMediaRoot { get; set; }
+    internal bool Incomplete { get; set; }
+    internal string LastActivity { get; set; } = "Opening the iPhone";
 }
 
 internal static class PhoneScanner
@@ -70,16 +72,47 @@ internal static class PhoneScanner
 
     internal static async Task<ScanResult> ScanAsync(PhoneDevice device, DateTime cutoff, IProgress<string> progress, CancellationToken cancellationToken)
     {
-        progress.Report("Opening the iPhone. Waiting for Windows USB access...");
-        cancellationToken.ThrowIfCancellationRequested();
         var result = new ScanResult();
-        var root = await Task.Run(() => StorageDevice.FromId(device.Id), cancellationToken)
-            .WaitAsync(TimeSpan.FromSeconds(60), cancellationToken) ??
-            throw new IOException("Windows could not open this device. Unlock and trust the iPhone, then try again.");
-        await FindMediaRootAsync(root, "", cutoff, result, progress, 0, cancellationToken);
-        if (!result.FoundMediaRoot)
-            result.Warnings.Add("No DCIM or Internal Storage folder was found. Unlock the iPhone, trust this PC, and check that photos are available locally.");
+        var trackedProgress = new ScanProgress(result, progress);
+        await PreservePartialScanAsync(result, async () =>
+        {
+            trackedProgress.Report("Opening the iPhone. Waiting for Windows USB access...");
+            cancellationToken.ThrowIfCancellationRequested();
+            var root = await Task.Run(() => StorageDevice.FromId(device.Id), cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(60), cancellationToken) ??
+                throw new IOException("Windows could not open this device. Unlock and trust the iPhone, then try again.");
+            await FindMediaRootAsync(root, "", cutoff, result, trackedProgress, 0, cancellationToken);
+            if (!result.FoundMediaRoot)
+            {
+                result.Incomplete = true;
+                result.Warnings.Add("No DCIM or Internal Storage folder was found. Unlock the iPhone, trust this PC, and check that photos are available locally.");
+            }
+        }, cancellationToken);
         return result;
+    }
+
+    internal static async Task PreservePartialScanAsync(ScanResult result, Func<Task> scan, CancellationToken cancellationToken)
+    {
+        try { await scan(); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            result.Incomplete = true;
+            result.Warnings.Add($"Scan stopped by user during: {result.LastActivity}. Some files and folders were not checked.");
+        }
+        catch (TimeoutException ex)
+        {
+            result.Incomplete = true;
+            result.Warnings.Add($"Scan timed out during: {result.LastActivity}. {ex.Message} Some files and folders were not checked.");
+        }
+    }
+
+    private sealed class ScanProgress(ScanResult result, IProgress<string> target) : IProgress<string>
+    {
+        public void Report(string value)
+        {
+            result.LastActivity = value;
+            target.Report(value);
+        }
     }
 
     private static async Task FindMediaRootAsync(StorageFolder folder, string path, DateTime cutoff, ScanResult result, IProgress<string> progress, int depth, CancellationToken cancellationToken)
@@ -88,6 +121,7 @@ internal static class PhoneScanner
         progress.Report("Looking for camera storage: " + (string.IsNullOrEmpty(path) ? "device root" : path));
         if (depth > 8)
         {
+            result.Incomplete = true;
             result.Warnings.Add($"Folder nesting limit reached at {path}.");
             return;
         }
@@ -97,6 +131,7 @@ internal static class PhoneScanner
         catch (TimeoutException) { throw; }
         catch (Exception ex)
         {
+            result.Incomplete = true;
             result.Warnings.Add($"Cannot list {path}: {ex.Message}");
             return;
         }
@@ -121,6 +156,7 @@ internal static class PhoneScanner
         cancellationToken.ThrowIfCancellationRequested();
         if (depth > 20)
         {
+            result.Incomplete = true;
             result.Warnings.Add($"Folder nesting limit reached at {path}.");
             return;
         }
@@ -173,7 +209,7 @@ internal static class PhoneScanner
         }
         catch (OperationCanceledException) { throw; }
         catch (TimeoutException) { throw; }
-        catch (Exception ex) { result.Warnings.Add($"Cannot list files in {path}: {ex.Message}"); }
+        catch (Exception ex) { result.Incomplete = true; result.Warnings.Add($"Cannot list files in {path}: {ex.Message}"); }
 
         try
         {
@@ -182,6 +218,6 @@ internal static class PhoneScanner
         }
         catch (OperationCanceledException) { throw; }
         catch (TimeoutException) { throw; }
-        catch (Exception ex) { result.Warnings.Add($"Cannot list subfolders in {path}: {ex.Message}"); }
+        catch (Exception ex) { result.Incomplete = true; result.Warnings.Add($"Cannot list subfolders in {path}: {ex.Message}"); }
     }
 }

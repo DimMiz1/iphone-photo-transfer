@@ -8,11 +8,13 @@ A Windows app for copying older iPhone photos and videos over USB while leaving 
 
 ## Run on another Windows PC
 
-1. Use a Windows 10 version 2004 or later, or Windows 11 PC with an x64 processor and enough free space. [Download iPhonePhotoTransfer.exe](https://github.com/DimMiz1/iphone-photo-transfer/releases/download/v0.3.0-preview/iPhonePhotoTransfer.exe) and double-click it. There is no ZIP to extract, installer, or separate .NET download. The release is unsigned; Windows may show a security warning. Only run software whose origin you trust.
+1. Use a Windows 10 version 2004 or later, or Windows 11 PC with an x64 processor and enough free space. [Download iPhonePhotoTransfer.exe](https://github.com/DimMiz1/iphone-photo-transfer/releases/download/v0.4.0-preview/iPhonePhotoTransfer.exe) and double-click it. There is no ZIP to extract, installer, or separate .NET download. The release is unsigned; Windows may show a security warning. Only run software whose origin you trust.
 2. Connect the iPhone with a data-capable USB cable. Unlock it, and tap **Trust** or **Allow** if prompted. Keep it unlocked and connected. If Windows cannot see it, follow [Apple's Windows import instructions](https://support.apple.com/120267), including installing Apple Devices if needed. Confirm the iPhone is visible in Windows File Explorer.
 3. Click **Find devices**, select the iPhone, set the date, and choose a destination folder on `D:\` or another drive. The chosen date is exclusive: for example, `1 January 2025` selects dates strictly before that day.
 4. Click **Preview older media**, inspect the list and warnings, then click **Copy and verify** and confirm. During discovery/scanning the moving bars show activity, alongside the current step and elapsed time. Copying shows overall file progress and the current file's copy/verification byte progress. If Windows is waiting without new progress, the status says so; device operations time out after 60 seconds. **Stop** requests safe cancellation, keeping completed copies.
 5. In that folder, open `manifest.csv` and `scan-warnings.txt`, and open a representative selection of the copied photos and videos. Check failed and skipped items. Keep an additional independent backup.
+
+If scanning times out or you press Stop, the app retains the items already found and marks the scan **INCOMPLETE**. You can copy that partial preview, but other files may be missing; it is not a complete backup. A new scan starts over and does not resume automatically. If Windows continues to stall, keep the phone unlocked, reconnect it and retry. Never delete iPhone items on the basis of an incomplete scan.
 
 The single executable includes the app's .NET runtime and libraries; it extracts native components automatically when needed. Windows or Apple device support may still need separate setup if the PC cannot detect the iPhone. The other PC does not need the .NET SDK.
 

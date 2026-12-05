@@ -229,10 +229,21 @@ internal sealed class MainForm : Form
             WriteLog($"Found {result.MediaCount} supported media files: {result.Eligible.Count} older, {result.Newer} on/after cutoff, {result.UnknownDates} with unavailable dates (skipped).");
             foreach (string warning in result.Warnings) WriteLog("WARNING: " + warning);
             WriteLog("The preview reflects only files and dates exposed over USB, not necessarily the complete Photos library.");
-            progressText.Text = $"Scan finished: {result.MediaCount:N0} media checked, {result.Eligible.Count:N0} eligible, {result.UnknownDates:N0} missing dates.";
-            overallProgress.Value = 1000;
-            SetActivity(result.Eligible.Count > 0 ? "Review the preview, choose a destination on this PC, then copy." :
-                "No eligible files found. Check warnings and missing dates; nothing was copied.");
+            if (result.Incomplete)
+            {
+                WriteLog("INCOMPLETE SCAN: only the items shown were checked. Other files and folders may be missing. Do not delete anything from the iPhone.");
+                progressText.Text = $"INCOMPLETE scan: {result.MediaCount:N0} media checked, {result.Eligible.Count:N0} eligible. See warnings.";
+                SetActivity(result.Eligible.Count > 0
+                    ? "Scan incomplete. Review warnings; you can copy the items found, but this is not a complete backup."
+                    : "Scan incomplete; no eligible items found. See warnings, reconnect and try again.");
+            }
+            else
+            {
+                progressText.Text = $"Scan finished: {result.MediaCount:N0} media checked, {result.Eligible.Count:N0} eligible, {result.UnknownDates:N0} missing dates.";
+                overallProgress.Value = 1000;
+                SetActivity(result.Eligible.Count > 0 ? "Review the preview, choose a destination on this PC, then copy." :
+                    "No eligible files found. Check warnings and missing dates; nothing was copied.");
+            }
         }
         catch (OperationCanceledException) { WriteLog("Scan stopped. Partial preview discarded; nothing was copied."); SetActivity("Scan stopped."); progressText.Text = "Stopped."; }
         catch (Exception ex) { WriteLog("Scan failed: " + ex.Message); SetActivity("Scan failed. See the error above; reconnect and retry."); progressText.Text = "Failed."; }
@@ -244,7 +255,8 @@ internal sealed class MainForm : Form
         if (currentScan == null || currentScan.Eligible.Count == 0) return;
         if (string.IsNullOrWhiteSpace(destination.Text) || !Directory.Exists(destination.Text))
         { MessageBox.Show(this, "Choose an existing destination folder first."); return; }
-        string warning = $"Copy {currentScan.Eligible.Count} previewed files to a new folder under:\n{destination.Text}\n\n" +
+        string warning = (currentScan.Incomplete ? "WARNING: THE SCAN IS INCOMPLETE. Many photos and videos may be missing. Copying these items is not a complete backup. Do not delete items from your iPhone.\n\n" : "") +
+            $"Copy {currentScan.Eligible.Count} previewed files to a new folder under:\n{destination.Text}\n\n" +
             "Files will be grouped into Batch-001, Batch-002, etc., each with at most 15 GB of media for a 16 GB USB stick. Copy these folders one at a time from this PC to your main PC. Files larger than 15 GB will fail, not be split.\n\n" +
             "The iPhone will not be modified. Keep it unlocked and connected.";
         if (MessageBox.Show(this, warning, "Confirm copy", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
@@ -272,7 +284,7 @@ internal sealed class MainForm : Form
                 "Use exFAT if any file is larger than 4 GB (FAT32 cannot store it). Check the stick has enough free space; do not format or erase a stick with needed data.\r\n" +
                 "Each batch includes its own manifest. USB copies are not verified by this app: verify them on the main PC and keep the work-PC backup. Nothing on the iPhone was deleted.\r\n", Encoding.UTF8);
             await File.WriteAllLinesAsync(Path.Combine(session, "scan-warnings.txt"),
-                new[] { $"Cutoff (exclusive): {cutoff.Value:yyyy-MM-dd}", $"Media: {currentScan.MediaCount}; eligible: {currentScan.Eligible.Count}; on/after cutoff: {currentScan.Newer}; date unavailable: {currentScan.UnknownDates}" }
+                new[] { $"Scan status: {(currentScan.Incomplete ? "INCOMPLETE - files and folders may be missing; do not delete iPhone items" : "completed")}", $"Cutoff (exclusive): {cutoff.Value:yyyy-MM-dd}", $"Media: {currentScan.MediaCount}; eligible: {currentScan.Eligible.Count}; on/after cutoff: {currentScan.Newer}; date unavailable: {currentScan.UnknownDates}" }
                     .Concat(currentScan.Warnings), Encoding.UTF8);
             foreach (var item in currentScan.Eligible)
             {

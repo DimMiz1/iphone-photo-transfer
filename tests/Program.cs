@@ -135,6 +135,23 @@ using (var blockedCancellation = new CancellationTokenSource())
     finally { release.TrySetResult(); }
 }
 
+var timedOutScan = new ScanResult { MediaCount = 12, LastActivity = "Listing files in Internal Storage\\202603_a" };
+await PhoneScanner.PreservePartialScanAsync(timedOutScan,
+    () => Task.FromException(new TimeoutException("Device did not respond.")), CancellationToken.None);
+Check(timedOutScan.Incomplete && timedOutScan.MediaCount == 12, "Timeout must retain scanned results and mark them incomplete");
+Check(timedOutScan.Warnings.Single().Contains("202603_a") && timedOutScan.Warnings.Single().Contains("not checked"),
+    "Timeout warning must identify the interrupted folder and incomplete scan");
+
+using (var stoppedScanCancellation = new CancellationTokenSource())
+{
+    stoppedScanCancellation.Cancel();
+    var stoppedScan = new ScanResult { MediaCount = 5, LastActivity = "Reading dates" };
+    await PhoneScanner.PreservePartialScanAsync(stoppedScan,
+        () => Task.FromCanceled(stoppedScanCancellation.Token), stoppedScanCancellation.Token);
+    Check(stoppedScan.Incomplete && stoppedScan.MediaCount == 5 && stoppedScan.Warnings.Single().Contains("stopped by user"),
+        "Stop must retain scanned results and clearly mark them incomplete");
+}
+
 try
 {
     var devices = await PhoneScanner.FindDevicesAsync();
